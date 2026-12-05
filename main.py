@@ -57,6 +57,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        "https://meridian-frontend-inky.vercel.app",
         "http://localhost:5173",
         "http://localhost:5174",
         "http://localhost:8080",
