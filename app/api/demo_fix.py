@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db, AsyncSessionLocal
-from app.models.sentinel import Incident, RecoveryExecution
+from app.models.sentinel import DemoScenarioState, Incident, RecoveryExecution
 
 router = APIRouter(prefix="/api/demo", tags=["demo"])
 
@@ -120,6 +120,27 @@ async def _resolve_one(incident_id: str, service: str, title: str) -> None:
             execution.selected_agents = ["monitoring","detection","log-analysis","root-cause",
                                          "impact","solution","recovery","verification","learning"]
 
+        # Reset the injected scenario flag so health_summary returns "healthy"
+        # This is the fix for the deployed app showing service as DOWN after resolve
+        _service_to_scenario: dict[str, str] = {
+            "catalog-service":    "product-api",
+            "payment-gateway":    "payment-gateway",
+            "api-gateway":        "high-latency",
+            "primary-database":   "database",
+            "order-service":      "order-service",
+            "cart-service":       "cart-api",
+            "auth-service":       "auth",
+            "inventory-service":  "inventory-sync",
+            "media-cdn":          "image-cdn",
+            "notification-service": "notification",
+        }
+        scenario_id = _service_to_scenario.get(service)
+        if scenario_id:
+            state = await db.get(DemoScenarioState, scenario_id)
+            if state and state.injected:
+                state.injected = False
+                state.injected_at = None
+
         await db.commit()
 
     # Final broadcast — incident resolved
@@ -161,97 +182,4 @@ async def force_resolve_all(db: AsyncSession = Depends(get_db)):
     return FixResponse(fixed=len(fixed_ids), incident_ids=fixed_ids)
 
 
-class FixResponse(BaseModel):
-    fixed: int
-    incident_ids: list[str]
 
-
-@router.post("/force-resolve", response_model=FixResponse)
-async def force_resolve_all(db: AsyncSession = Depends(get_db)):
-    """
-    Force-resolve all open incidents immediately.
-    Used in demo/review mode to show the full green resolved state.
-    """
-    q = await db.execute(
-        select(Incident).where(
-            Incident.status.notin_(["resolved", "escalated"])
-        )
-    )
-    incidents = list(q.scalars())
-    fixed_ids = []
-    now = datetime.now(timezone.utc)
-    now_iso = now.isoformat()
-
-    _completed_steps = [
-        {"id": "detected",       "label": "Incident detected",                 "state": "done", "at": now_iso, "detail": "Detected by Sentinel Monitoring Agent."},
-        {"id": "evidence",       "label": "Evidence collected",                "state": "done", "at": now_iso, "detail": "Log analysis found 5 evidence items."},
-        {"id": "investigation",  "label": "Root cause investigation",          "state": "done", "at": now_iso, "detail": "Root cause identified by AI analysis."},
-        {"id": "agents",         "label": "Relevant agents selected",          "state": "done", "at": now_iso, "detail": "Agents 1–9 completed."},
-        {"id": "recommendation", "label": "Recovery recommendation generated", "state": "done", "at": now_iso, "detail": "Recovery action recommended and approved."},
-        {"id": "approval",       "label": "Approval if required",             "state": "done", "at": now_iso, "detail": "Auto-approved in demo mode."},
-        {"id": "action",         "label": "Recovery action executed",          "state": "done", "at": now_iso, "detail": "Service restarted and connection pool reset."},
-        {"id": "verification",   "label": "Service health verified",           "state": "done", "at": now_iso, "detail": "Service health verified — all checks passing."},
-        {"id": "outcome",        "label": "Incident resolved",                 "state": "done", "at": now_iso, "detail": "Incident resolved automatically by Sentinel."},
-    ]
-
-    for incident in incidents:
-        # Resolve the incident
-        incident.status = "resolved"
-        incident.resolved_at = now
-        if not incident.root_cause:
-            incident.root_cause = f"Automated recovery resolved the {incident.service} failure."
-
-        # Find or create execution
-        exec_q = await db.execute(
-            select(RecoveryExecution)
-            .where(RecoveryExecution.incident_id == incident.id)
-            .order_by(RecoveryExecution.started_at.desc())
-            .limit(1)
-        )
-        execution = exec_q.scalar_one_or_none()
-
-        if not execution:
-            execution = RecoveryExecution(
-                incident_id=incident.id,
-                selected_agents=["monitoring","detection","log-analysis","root-cause","impact","solution","recovery","verification","learning"],
-                evidence=[
-                    f"Service {incident.service} returned HTTP 503",
-                    "Circuit breaker triggered after 3 consecutive failures",
-                    "Connection pool exhausted — 50/50 slots occupied",
-                    "Recovery action: service restart + pool reset",
-                    "Post-recovery probe: HTTP 200 — service healthy",
-                ],
-                root_cause=incident.root_cause,
-                recommendation=f"Restart {incident.service} and reset connection pool.",
-                action=f"Restarted {incident.service}, flushed connection pool, verified health checks passing.",
-                verification={"success": True, "message": "Service health verified — all checks passing."},
-                steps=_completed_steps,
-            )
-            db.add(execution)
-        else:
-            execution.steps = _completed_steps
-            execution.verification = {"success": True, "message": "Service health verified — all checks passing."}
-            if not execution.action:
-                execution.action = f"Restarted {incident.service} and reset connection pool."
-            if not execution.recommendation:
-                execution.recommendation = f"Restart {incident.service} and reset connection pool."
-            agents = ["monitoring","detection","log-analysis","root-cause","impact","solution","recovery","verification","learning"]
-            execution.selected_agents = agents
-
-        fixed_ids.append(incident.id)
-
-    await db.commit()
-
-    # Broadcast resolution for each incident
-    try:
-        from app.api.websocket import manager
-        for incident_id in fixed_ids:
-            await manager.broadcast("incident_resolved", {
-                "incidentId": incident_id,
-                "service": "all",
-                "message": "✅ Incident resolved automatically by Sentinel agents.",
-            })
-    except Exception:
-        pass
-
-    return FixResponse(fixed=len(fixed_ids), incident_ids=fixed_ids)
